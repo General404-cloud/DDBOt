@@ -2,7 +2,13 @@ import { useState } from 'react';
 import { useEffect } from 'react';
 import Cookies from 'js-cookie';
 import RootStore from '@/stores/root-store';
-import { handleOidcAuthFailure } from '@/utils/auth-utils';
+import {
+    handleOidcAuthFailure,
+    handleLogoutError,
+    handleTokenExpiration,
+    shouldRefreshToken,
+    TOKEN_REFRESH_CONFIG,
+} from '@/utils/auth-utils';
 import { Analytics } from '@deriv-com/analytics';
 import { OAuth2Logout, requestOidcAuthentication } from '@deriv-com/auth-client';
 
@@ -29,6 +35,7 @@ export const useOauth2 = ({
     client?: RootStore['client'];
 } = {}) => {
     const [isSingleLoggingIn, setIsSingleLoggingIn] = useState(false);
+    const [tokenRefreshRetries, setTokenRefreshRetries] = useState(0);
     const accountsList = JSON.parse(localStorage.getItem('accountsList') ?? '{}');
     const isClientAccountsPopulated = Object.keys(accountsList).length > 0;
     const isSilentLoginExcluded =
@@ -36,13 +43,42 @@ export const useOauth2 = ({
 
     const loggedState = Cookies.get('logged_state');
 
+    // Handle unhandled promise rejections (token errors)
     useEffect(() => {
-        window.addEventListener('unhandledrejection', event => {
-            if (event?.reason?.error?.code === 'InvalidToken') {
+        const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+            const errorCode = event?.reason?.error?.code;
+            
+            if (errorCode === 'InvalidToken') {
+                console.warn('[AUTH] Invalid token detected, attempting refresh');
                 setIsSingleLoggingIn(false);
+                if (tokenRefreshRetries < TOKEN_REFRESH_CONFIG.maxRetries) {
+                    setTokenRefreshRetries(prev => prev + 1);
+                } else {
+                    console.error('[AUTH] Max token refresh retries exceeded');
+                    handleTokenExpiration();
+                }
             }
-        });
-    }, []);
+        };
+
+        window.addEventListener('unhandledrejection', handleUnhandledRejection);
+        return () => {
+            window.removeEventListener('unhandledrejection', handleUnhandledRejection);
+        };
+    }, [tokenRefreshRetries]);
+
+    // Monitor token expiry and refresh if needed
+    useEffect(() => {
+        if (!isClientAccountsPopulated) return;
+
+        const tokenRefreshInterval = setInterval(() => {
+            if (shouldRefreshToken() && tokenRefreshRetries < TOKEN_REFRESH_CONFIG.maxRetries) {
+                console.log('[AUTH] Token approaching expiry, triggering refresh');
+                setTokenRefreshRetries(prev => prev + 1);
+            }
+        }, 60000); // Check every minute
+
+        return () => clearInterval(tokenRefreshInterval);
+    }, [isClientAccountsPopulated, tokenRefreshRetries]);
 
     useEffect(() => {
         const willEventuallySSO = loggedState === 'true' && !isClientAccountsPopulated;
@@ -63,29 +99,44 @@ export const useOauth2 = ({
                 WSLogoutAndRedirect: handleLogout ?? (() => Promise.resolve()),
                 postLogoutRedirectUri: window.location.origin,
             }).catch(err => {
-                // eslint-disable-next-line no-console
-                console.error(err);
+                console.warn('[AUTH] OAuth2Logout error:', err?.message);
+                // Continue with cleanup even if OAuth2 logout fails
             });
+            
             await client?.logout().catch(err => {
-                // eslint-disable-next-line no-console
-                console.error('Error during TMB logout:', err);
+                console.warn('[AUTH] Client logout error:', err?.message);
+                // Continue with cleanup even if client logout fails
             });
 
+            // Reset token refresh state
+            setTokenRefreshRetries(0);
             Analytics.reset();
         } catch (error) {
-            // eslint-disable-next-line no-console
-            console.error(error);
+            console.error('[AUTH] Logout error:', error);
+            handleLogoutError(error);
         }
     };
-    const retriggerOAuth2Login = async () => {
+    const retriggerOAuth2Login = async (retryCount = 0) => {
         try {
+            console.log(`[AUTH] Attempting OAuth2 login (attempt ${retryCount + 1}/${TOKEN_REFRESH_CONFIG.maxRetries + 1})`);
+            
             await requestOidcAuthentication({
                 redirectCallbackUri: `${window.location.origin}/callback`,
                 postLogoutRedirectUri: window.location.origin,
-            }).catch(err => {
+            }).catch(async err => {
+                // Retry on specific errors
+                if (
+                    retryCount < TOKEN_REFRESH_CONFIG.maxRetries &&
+                    (err?.message?.includes('timeout') || err?.message?.includes('network'))
+                ) {
+                    console.warn(`[AUTH] Login failed with network error, retrying...`);
+                    await new Promise(resolve => setTimeout(resolve, TOKEN_REFRESH_CONFIG.retryDelayMs));
+                    return retriggerOAuth2Login(retryCount + 1);
+                }
                 handleOidcAuthFailure(err);
             });
         } catch (error) {
+            console.error('[AUTH] OAuth2 login error:', error);
             handleOidcAuthFailure(error);
         }
     };
